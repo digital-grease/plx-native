@@ -1894,7 +1894,9 @@ pub(super) fn build_stream(off: &plx_base::task::OffFrame, rk: &str, part: &str,
         if let Some(tune) = &env.live {
             let mut plan = base_plan();
             if let Some(client) = client {
-                build_live_stream(off, tune, client, env, &mut plan);
+                build_live_stream(off, tune, client, &mut plan, |plan, live, session| {
+                    live_plan(off, client, env, plan, live, session);
+                });
             }
             return plan;
         }
@@ -3433,9 +3435,9 @@ pub(super) fn video_copy_fps(contract: &plx_plex::plex::EncodeContract, src_fps:
 /// conversion: a lane the decision named and the reader cannot take is refused with the Forced
 /// read-out, and a playlist with nothing named wrong is read as recorded, as the library's Forced
 /// takes an unnamed codec.
-fn build_live_stream(
+pub(super) fn build_live_stream(
     off: &plx_base::task::OffFrame, tune: &LiveTune, client: &plx_plex::plex::Client,
-    env: &ResolveEnv, plan: &mut Plan,
+    plan: &mut Plan, after_tune: impl FnOnce(&mut Plan, &plx_plex::plex::livetv::LiveSession, &str),
 ) {
     use plx_plex::plex::livetv::TuneOutcome;
     let session = new_sess("");
@@ -3449,19 +3451,11 @@ fn build_live_stream(
         }
     };
     plan.live = Some(live.clone());
-    keep_the_tune_if_it_unwinds(plan, |plan| live_plan(off, client, env, plan, &live, &session));
-}
-
-/// **The tune outlives a fault in the build after it.** A tuned session is a server object that
-/// holds one of the server's tuners until its `stopped`, and only this plan names it. The resolve
-/// worker catches a panicking `build_stream` and lands an empty plan in its place, which names
-/// nothing to stop, so a fault past the tune left the tuner held until the server expired the
-/// session. Here the fault is caught where the plan is still in hand: the plan keeps its session,
-/// its live session and any conversion id the decision registered, loses the URL it may have
-/// half-built and any verdict, and lands as a failed plan, whose landing retires what it names
-/// (`abandoned_plan_resources`), the live session's `stopped` first.
-pub(super) fn keep_the_tune_if_it_unwinds(plan: &mut Plan, after_tune: impl FnOnce(&mut Plan)) {
-    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| after_tune(&mut *plan))).is_err();
+    // The resolve worker discards a panicking build. Catch post-tune faults while the plan
+    // still owns the session, so the failed landing can release the tuner.
+    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        after_tune(plan, &live, &session);
+    })).is_err();
     if unwound {
         crate::player::log("livetv: the stream build unwound after the tune; the failed plan keeps the session to stop");
         plan.url.clear();

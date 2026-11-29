@@ -1920,30 +1920,52 @@ fn a_live_plan_abandoned_after_its_tune_still_stops_the_recording() {
     assert!(abandoned_plan_resources(&Plan::default()).is_none());
 }
 
-/// **A build that unwinds after its tune still names the session it tuned.** The resolve worker
-/// catches a panicking `build_stream` and lands an empty plan in its place, and an empty plan names
-/// nothing to stop: the tuner the tune took stayed held until the server expired the session. Past
-/// the tune the build is guarded, so the plan that lands is the tuned one, failed (no URL, no
-/// verdict), and a failed landing retires what it names (`abandoned_plan_resources`), the live
-/// session's `stopped` included.
+/// A successful tune followed by a build panic lands as failed and retires the recording once.
 #[test]
-fn a_live_build_that_unwinds_after_its_tune_still_names_the_session_to_stop() {
-    let live = plx_plex::plex::livetv::LiveSession { key: "/livetv/sessions/abcdef01".into(), rating_key: String::new() };
-    // What the resolve worker does with `build_stream`: a panic lands as an empty plan.
-    let landed = std::panic::catch_unwind(|| {
-        let mut plan = Plan { sid: ServerId::from_raw(3), sess: "s1".into(), live: Some(live.clone()), ..Default::default() };
-        keep_the_tune_if_it_unwinds(&mut plan, |plan| {
-            plan.url = "http://127.0.0.1/half-built".into();
-            panic!("a fault after the tune");
-        });
-        plan
-    })
-    .unwrap_or_else(|_| Plan::default());
-    assert!(landed.url.is_empty(), "a half-built URL never plays: {}", landed.url);
-    assert!(landed.verdict.is_none());
-    let resources = abandoned_plan_resources(&landed).expect("the tuned session is still a server object to retire");
-    assert_eq!(resources.live, Some((live, "s1".to_string())));
-    assert_eq!(resources.identities, vec!["s1".to_string()]);
+fn a_live_build_that_unwinds_after_its_tune_stops_the_recording_once() {
+    use std::time::Duration;
+    let mut ps = PlaybackSession::IDLE;
+    let _guard = fresh_registry(&mut ps);
+    let (port, rx) = live_pms(false);
+    let sid = plx_plex::plex::register_for_test("live-build-panic", "127.0.0.1", port, "tok", "cid");
+    let client = plx_plex::plex::client_for(sid).unwrap();
+    let off = plx_base::task::OffFrame::for_test();
+    let tune = LiveTune { dvr: "7".into(), channel: "C101.242.ersatztv.org".into() };
+    let mut plan = Plan { sid, ..Plan::default() };
+    build_live_stream(&off, &tune, client, &mut plan, |plan, _, session| {
+        plan.url = "http://127.0.0.1/half-built".into();
+        plan.tsession = session.to_owned();
+        panic!("a fault after the tune");
+    });
+    let session = plan.sess.clone();
+    let request = rx.recv_timeout(Duration::from_secs(5)).expect("PMS received the tune");
+    assert!(request.starts_with("POST /livetv/"), "{request}");
+    assert_eq!(query_param(&request, "X-Plex-Session-Identifier"), Some(session.as_str()));
+
+    *PLAY_SLOT.lock().unwrap() = Some(PlayLanding {
+        gen: PLAY_GEN.load(Ordering::SeqCst),
+        trace_generation: 0,
+        contract_revision: desired_contract_revision(),
+        candidate_purpose: CandidatePurpose::NewCandidate,
+        plan,
+        rk: String::new(),
+    });
+    let mut meta = plx_data::stores::metadata::MetadataStore::default();
+    assert!(pump_play(&mut ps, &mut meta).is_none(), "a half-built source never plays");
+    assert!(wait_resolve_workers_for_test(Duration::from_secs(5)), "cleanup releases the tune fence");
+    let stopped = rx.recv_timeout(Duration::from_secs(5)).expect("cleanup sent stopped");
+    assert!(stopped.starts_with("POST /:/timeline?"), "{stopped}");
+    assert_eq!(query_param(&stopped, "state"), Some("stopped"));
+    assert_eq!(query_param(&stopped, "X-Plex-Session-Identifier"), Some(session.as_str()));
+    let encoder_stop = rx.recv_timeout(Duration::from_secs(5)).expect("cleanup stopped the conversion");
+    assert!(encoder_stop.starts_with("GET /video/:/transcode/universal/stop?"), "{encoder_stop}");
+    assert_eq!(query_param(&encoder_stop, "session"), Some(session.as_str()));
+    let still_owned = ps.cur_live.is_some() || !ps.tsession.is_empty();
+    scrobble_stop(&mut ps, None, None);
+    drain_scrobble();
+    assert!(!still_owned, "retirement owns the failed tune and its conversion");
+    assert!(rx.try_iter().all(|line| query_param(&line, "state") != Some("stopped")),
+        "closing the failed player must not send another stopped");
 }
 
 #[test]
